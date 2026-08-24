@@ -54,15 +54,15 @@ public:
     void abandonPendingRequest();
 
 public slots:
-    void Release();
-    QString RequestPinCode(const QDBusObjectPath& device);
-    void DisplayPinCode(const QDBusObjectPath& device, const QString& pinCode);
-    uint RequestPasskey(const QDBusObjectPath& device);
-    void DisplayPasskey(const QDBusObjectPath& device, uint passkey, ushort entered);
-    void RequestConfirmation(const QDBusObjectPath& device, uint passkey);
-    void RequestAuthorization(const QDBusObjectPath& device);
-    void AuthorizeService(const QDBusObjectPath& device, const QString& uuid);
-    void Cancel();
+    Q_SCRIPTABLE void Release();
+    Q_SCRIPTABLE QString RequestPinCode(const QDBusObjectPath& device);
+    Q_SCRIPTABLE void DisplayPinCode(const QDBusObjectPath& device, const QString& pinCode);
+    Q_SCRIPTABLE uint RequestPasskey(const QDBusObjectPath& device);
+    Q_SCRIPTABLE void DisplayPasskey(const QDBusObjectPath& device, uint passkey, ushort entered);
+    Q_SCRIPTABLE void RequestConfirmation(const QDBusObjectPath& device, uint passkey);
+    Q_SCRIPTABLE void RequestAuthorization(const QDBusObjectPath& device);
+    Q_SCRIPTABLE void AuthorizeService(const QDBusObjectPath& device, const QString& uuid);
+    Q_SCRIPTABLE void Cancel();
 
 private:
     // Rejects the call if one is pending
@@ -140,6 +140,7 @@ signals:
     void deviceAdded(int index);
     void deviceRemoved(int index);
     void deviceChanged(int index);
+    void deviceMoved(int from, int to);
     void devicesReset();
 
     void operationFailed(QString deviceName, QString operation, QString error);
@@ -163,12 +164,17 @@ private:
 
     void addOrUpdateDevice(const QString& path, const QVariantMap& properties);
     void removeDeviceByPath(const QString& path);
+    void refreshDeviceProperties(const QString& path);
     int indexOfDevice(const QString& path) const;
     int sortedInsertPosition(const BluetoothDevice& device) const;
     void replaceDevice(int index, const BluetoothDevice& device);
     void setDeviceBusy(const QString& path, bool busy);
 
     QString deviceNameForPath(const QString& path) const;
+    bool isDevicePaired(const QString& path) const;
+
+    // True if a UI is connected to agentRequest()
+    bool hasAgentRequestListeners() const;
 
     // Async call reporting failures via operationFailed()
     void callDeviceMethod(const QString& path, const QString& method, const QString& operationName);
@@ -191,6 +197,9 @@ private:
     QString m_AdapterName;
     bool m_Powered;
     bool m_Discovering;
+
+    // Discovering covers all clients, so track our own session
+    bool m_DiscoveryRequested;
 #endif
 
     QVector<BluetoothDevice> m_Devices;

@@ -36,6 +36,7 @@ private slots:
     void handleDeviceAdded(int index);
     void handleDeviceRemoved(int index);
     void handleDeviceChanged(int index);
+    void handleDeviceMoved(int from, int to);
     void handleDevicesReset();
 
 private:

@@ -22,6 +22,8 @@ void BluetoothDeviceModel::initialize(BluetoothManager* manager)
             this, &BluetoothDeviceModel::handleDeviceRemoved);
     connect(m_Manager, &BluetoothManager::deviceChanged,
             this, &BluetoothDeviceModel::handleDeviceChanged);
+    connect(m_Manager, &BluetoothManager::deviceMoved,
+            this, &BluetoothDeviceModel::handleDeviceMoved);
     connect(m_Manager, &BluetoothManager::devicesReset,
             this, &BluetoothDeviceModel::handleDevicesReset);
 }
@@ -114,6 +116,17 @@ void BluetoothDeviceModel::handleDeviceChanged(int index)
 
     m_Devices = m_Manager->devices();
     emit dataChanged(createIndex(index, 0), createIndex(index, 0));
+}
+
+void BluetoothDeviceModel::handleDeviceMoved(int from, int to)
+{
+    Q_ASSERT(from >= 0 && from < m_Devices.count());
+    Q_ASSERT(to >= 0 && to < m_Devices.count());
+
+    // beginMoveRows() takes the destination in pre-move indexes
+    beginMoveRows(QModelIndex(), from, from, QModelIndex(), (to > from) ? to + 1 : to);
+    m_Devices = m_Manager->devices();
+    endMoveRows();
 }
 
 void BluetoothDeviceModel::handleDevicesReset()

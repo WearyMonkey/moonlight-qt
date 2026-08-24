@@ -64,6 +64,15 @@ void BluetoothAgent::beginRequest(int type, const QString& devicePath, const QSt
         return;
     }
 
+    // Reply now rather than leaving BlueZ to time out
+    if (!m_Manager->hasAgentRequestListeners()) {
+        qWarning() << "Rejecting Bluetooth agent request for" << devicePath << "- no UI is available to handle it";
+        QDBusConnection::systemBus().send(
+            message().createErrorReply(QStringLiteral("org.bluez.Error.Rejected"),
+                                       QStringLiteral("No user interface is available to handle this request")));
+        return;
+    }
+
     m_PendingMessage = message();
     m_PendingType = type;
     m_RequestPending = true;
@@ -94,9 +103,20 @@ void BluetoothAgent::respond(bool accepted, const QString& value)
     case BluetoothManager::EnterPinCode:
         QDBusConnection::systemBus().send(pendingMessage.createReply(value));
         break;
-    case BluetoothManager::EnterPasskey:
-        QDBusConnection::systemBus().send(pendingMessage.createReply(QVariant(value.toUInt())));
+    case BluetoothManager::EnterPasskey: {
+        // Passkeys are 6-digit numbers
+        bool valid;
+        uint passkey = value.toUInt(&valid);
+        if (!valid || passkey > 999999) {
+            QDBusConnection::systemBus().send(
+                pendingMessage.createErrorReply(QStringLiteral("org.bluez.Error.Rejected"),
+                                                QStringLiteral("Invalid passkey")));
+        }
+        else {
+            QDBusConnection::systemBus().send(pendingMessage.createReply(QVariant(passkey)));
+        }
         break;
+    }
     default:
         QDBusConnection::systemBus().send(pendingMessage.createReply());
         break;
@@ -114,6 +134,9 @@ void BluetoothAgent::abandonPendingRequest()
         m_PendingMessage.createErrorReply(QStringLiteral("org.bluez.Error.Canceled"),
                                           QStringLiteral("Cancelled")));
     m_PendingMessage = QDBusMessage();
+
+    // Let the UI close any prompt for this request
+    emit m_Manager->agentRequestCancelled();
 }
 
 void BluetoothAgent::Release()
@@ -157,12 +180,22 @@ void BluetoothAgent::RequestConfirmation(const QDBusObjectPath& device, uint pas
 
 void BluetoothAgent::RequestAuthorization(const QDBusObjectPath& device)
 {
+    // Paired devices may reconnect without prompting
+    if (m_Manager->isDevicePaired(device.path())) {
+        return;
+    }
+
     beginRequest(BluetoothManager::ConfirmAuthorization, device.path(), QString());
 }
 
 void BluetoothAgent::AuthorizeService(const QDBusObjectPath& device, const QString& uuid)
 {
     Q_UNUSED(uuid);
+
+    // Paired devices may reconnect without prompting
+    if (m_Manager->isDevicePaired(device.path())) {
+        return;
+    }
 
     // Ask rather than silently granting access
     beginRequest(BluetoothManager::ConfirmAuthorization, device.path(), QString());
@@ -172,8 +205,6 @@ void BluetoothAgent::Cancel()
 {
     // Remote device gave up on us
     abandonPendingRequest();
-
-    emit m_Manager->agentRequestCancelled();
 }
 
 BluetoothManager::BluetoothManager(QObject* parent)
@@ -182,7 +213,8 @@ BluetoothManager::BluetoothManager(QObject* parent)
       m_Agent(nullptr),
       m_AgentRegistered(false),
       m_Powered(false),
-      m_Discovering(false)
+      m_Discovering(false),
+      m_DiscoveryRequested(false)
 {
     qDBusRegisterMetaType<DBusInterfaceList>();
     qDBusRegisterMetaType<DBusManagedObjectList>();
@@ -232,7 +264,7 @@ void BluetoothManager::connectToBlueZ()
 
     if (m_Agent == nullptr) {
         m_Agent = new BluetoothAgent(this);
-        if (!bus.registerObject(AGENT_PATH, m_Agent, QDBusConnection::ExportAllSlots)) {
+        if (!bus.registerObject(AGENT_PATH, m_Agent, QDBusConnection::ExportScriptableSlots)) {
             qWarning() << "Unable to export our Bluetooth pairing agent on D-Bus:"
                        << bus.lastError().message();
         }
@@ -354,6 +386,10 @@ void BluetoothManager::updateAdapterProperties(const QVariantMap& properties)
         bool powered = properties.value(QStringLiteral("Powered")).toBool();
         if (powered != m_Powered) {
             m_Powered = powered;
+            if (!m_Powered) {
+                // Powering off ends our discovery session
+                m_DiscoveryRequested = false;
+            }
             emit poweredChanged();
         }
     }
@@ -406,12 +442,11 @@ void BluetoothManager::replaceDevice(int index, const BluetoothDevice& device)
         return;
     }
 
-    // Sort position changed, so move it
+    // Move rather than remove+add so views keep their selection
     m_Devices.removeAt(index);
-    emit deviceRemoved(index);
-
     m_Devices.insert(newIndex, device);
-    emit deviceAdded(newIndex);
+    emit deviceMoved(index, newIndex);
+    emit deviceChanged(newIndex);
 }
 
 void BluetoothManager::addOrUpdateDevice(const QString& path, const QVariantMap& properties)
@@ -424,6 +459,12 @@ void BluetoothManager::addOrUpdateDevice(const QString& path, const QVariantMap&
         return;
     }
 
+    // Ignore devices belonging to a different adapter
+    QVariant adapter = properties.value(QStringLiteral("Adapter"));
+    if (!adapter.isValid() || qvariant_cast<QDBusObjectPath>(adapter).path() != m_AdapterPath) {
+        return;
+    }
+
     BluetoothDevice device;
     device.path = path;
     applyDeviceProperties(device, properties);
@@ -431,6 +472,33 @@ void BluetoothManager::addOrUpdateDevice(const QString& path, const QVariantMap&
     int insertIndex = sortedInsertPosition(device);
     m_Devices.insert(insertIndex, device);
     emit deviceAdded(insertIndex);
+}
+
+void BluetoothManager::refreshDeviceProperties(const QString& path)
+{
+    QDBusMessage msg = QDBusMessage::createMethodCall(BLUEZ_SERVICE, path, PROPERTIES_IFACE,
+                                                      QStringLiteral("GetAll"));
+    msg << DEVICE_IFACE;
+
+    auto watcher = new QDBusPendingCallWatcher(QDBusConnection::systemBus().asyncCall(msg), this);
+    connect(watcher, &QDBusPendingCallWatcher::finished, this, [this, path](QDBusPendingCallWatcher* w) {
+        w->deleteLater();
+
+        QDBusPendingReply<QVariantMap> reply = *w;
+        if (reply.isError()) {
+            qWarning() << "GetAll() failed on" << path << ":" << reply.error().message();
+            return;
+        }
+
+        int index = indexOfDevice(path);
+        if (index < 0) {
+            return;
+        }
+
+        BluetoothDevice device = m_Devices.at(index);
+        applyDeviceProperties(device, reply.value());
+        replaceDevice(index, device);
+    });
 }
 
 void BluetoothManager::removeDeviceByPath(const QString& path)
@@ -475,6 +543,17 @@ QString BluetoothManager::deviceNameForPath(const QString& path) const
     }
 }
 
+bool BluetoothManager::isDevicePaired(const QString& path) const
+{
+    int index = indexOfDevice(path);
+    return index >= 0 && m_Devices.at(index).paired;
+}
+
+bool BluetoothManager::hasAgentRequestListeners() const
+{
+    return receivers(SIGNAL(agentRequest(int,QString,QString,QString))) > 0;
+}
+
 void BluetoothManager::reportAgentRequest(int type, const QString& devicePath, const QString& detail)
 {
     emit agentRequest(type, devicePath, deviceNameForPath(devicePath), detail);
@@ -501,6 +580,7 @@ void BluetoothManager::onServiceUnregistered()
     m_AdapterName.clear();
     m_Powered = false;
     m_Discovering = false;
+    m_DiscoveryRequested = false;
     m_StatusMessage = tr("The BlueZ Bluetooth service isn't running on this system.");
 
     m_Devices.clear();
@@ -535,6 +615,7 @@ void BluetoothManager::onInterfacesRemoved(const QDBusObjectPath& path, const QS
         m_AdapterName.clear();
         m_Powered = false;
         m_Discovering = false;
+        m_DiscoveryRequested = false;
         m_StatusMessage = tr("No Bluetooth adapter was found on this system.");
 
         m_Devices.clear();
@@ -552,9 +633,6 @@ void BluetoothManager::onInterfacesRemoved(const QDBusObjectPath& path, const QS
 void BluetoothManager::onPropertiesChanged(const QString& interface, const QVariantMap& changed,
                                            const QStringList& invalidated, const QDBusMessage& message)
 {
-    // Needed so our slot signature matches PropertiesChanged
-    Q_UNUSED(invalidated);
-
     if (interface == ADAPTER_IFACE) {
         if (message.path() == m_AdapterPath) {
             updateAdapterProperties(changed);
@@ -568,9 +646,20 @@ void BluetoothManager::onPropertiesChanged(const QString& interface, const QVari
         }
 
         BluetoothDevice device = m_Devices.at(index);
+        bool wasPaired = device.paired;
         applyDeviceProperties(device, changed);
 
         replaceDevice(index, device);
+
+        // Trust covers pairings we didn't initiate too
+        if (!wasPaired && device.paired && !device.trusted) {
+            setDeviceTrusted(device.path, true);
+        }
+
+        if (!invalidated.isEmpty()) {
+            // Invalidated properties come with no value
+            refreshDeviceProperties(device.path);
+        }
     }
 }
 
@@ -627,9 +716,12 @@ void BluetoothManager::setPowered(bool powered)
 
 void BluetoothManager::startDiscovery()
 {
-    if (m_AdapterPath.isEmpty() || m_Discovering) {
+    // Other clients may be discovering, so gate on our own session
+    if (m_AdapterPath.isEmpty() || m_DiscoveryRequested) {
         return;
     }
+
+    m_DiscoveryRequested = true;
 
     auto watcher = new QDBusPendingCallWatcher(
         QDBusConnection::systemBus().asyncCall(createAdapterCall(m_AdapterPath, QStringLiteral("StartDiscovery"))), this);
@@ -639,6 +731,7 @@ void BluetoothManager::startDiscovery()
         QDBusPendingReply<> reply = *w;
         if (reply.isError()) {
             qWarning() << "StartDiscovery() failed:" << reply.error().message();
+            m_DiscoveryRequested = false;
             emit operationFailed(adapterName(), tr("start scanning"), reply.error().message());
         }
     });
@@ -646,9 +739,11 @@ void BluetoothManager::startDiscovery()
 
 void BluetoothManager::stopDiscovery()
 {
-    if (m_AdapterPath.isEmpty() || !m_Discovering) {
+    if (m_AdapterPath.isEmpty() || !m_DiscoveryRequested) {
         return;
     }
+
+    m_DiscoveryRequested = false;
 
     // Scan stops when our connection ends
     QDBusConnection::systemBus().asyncCall(createAdapterCall(m_AdapterPath, QStringLiteral("StopDiscovery")));
@@ -705,8 +800,20 @@ void BluetoothManager::pairDevice(QString path)
             return;
         }
 
+        int index = indexOfDevice(path);
+        if (index < 0) {
+            return;
+        }
+
         // Untrusted devices cannot reconnect themselves
-        setDeviceTrusted(path, true);
+        if (!m_Devices.at(index).trusted) {
+            setDeviceTrusted(path, true);
+        }
+
+        // Pair() bonds but doesn't bring up profiles like HID
+        if (!m_Devices.at(index).connected) {
+            connectDevice(path);
+        }
     });
 }
 

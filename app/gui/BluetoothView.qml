@@ -105,20 +105,6 @@ Item {
         item.nextItemInFocusChain(false).forceActiveFocus(Qt.TabFocus)
     }
 
-    // The action the user likely wants
-    function activateDevice(device)
-    {
-        if (!device.paired) {
-            BluetoothManager.pairDevice(device.path)
-        }
-        else if (device.connected) {
-            BluetoothManager.disconnectDevice(device.path)
-        }
-        else {
-            BluetoothManager.connectDevice(device.path)
-        }
-    }
-
     function createModel()
     {
         // StackView.push() reparents us after initialization
@@ -365,11 +351,16 @@ Item {
                     }
                 }
 
-                onClicked: activateDevice(model)
+                function openContextMenu(atCursor)
+                {
+                    // Force synchronous completion if the menu is still loading
+                    deviceContextMenuLoader.asynchronous = false
+                    if (!deviceContextMenu) {
+                        return
+                    }
 
-                onPressAndHold: {
-                    // popup() positions the menu under cursor
-                    if (deviceContextMenu.popup) {
+                    if (atCursor && deviceContextMenu.popup) {
+                        // popup() positions the menu under cursor
                         deviceContextMenu.popup()
                     }
                     else {
@@ -377,6 +368,26 @@ Item {
                         deviceContextMenu.open()
                     }
                 }
+
+                onClicked: {
+                    if (model.busy) {
+                        return
+                    }
+
+                    if (!model.paired) {
+                        BluetoothManager.pairDevice(model.path)
+                    }
+                    else if (!model.connected) {
+                        BluetoothManager.connectDevice(model.path)
+                    }
+                    else {
+                        // Never disconnect on a bare click - the user may be
+                        // navigating with this very controller
+                        openContextMenu(false)
+                    }
+                }
+
+                onPressAndHold: openContextMenu(true)
 
                 MouseArea {
                     anchors.fill: parent
@@ -386,10 +397,7 @@ Item {
                     }
                 }
 
-                Keys.onMenuPressed: {
-                    // open() positions the menu on delegate
-                    deviceContextMenu.open()
-                }
+                Keys.onMenuPressed: openContextMenu(false)
 
                 Keys.onReturnPressed: clicked()
                 Keys.onEnterPressed: clicked()
@@ -504,8 +512,22 @@ Item {
                 inputMethodHints: (codeEntryDialog.requestType === BluetoothManager.EnterPasskey)
                                       ? Qt.ImhDigitsOnly : Qt.ImhNone
 
-                Keys.onReturnPressed: codeEntryDialog.accept()
-                Keys.onEnterPressed: codeEntryDialog.accept()
+                validator: RegExpValidator {
+                    // Passkeys are up to six digits, PINs up to 16 characters
+                    regExp: (codeEntryDialog.requestType === BluetoothManager.EnterPasskey)
+                                ? /[0-9]{1,6}/ : /.{1,16}/
+                }
+
+                Keys.onReturnPressed: {
+                    if (acceptableInput) {
+                        codeEntryDialog.accept()
+                    }
+                }
+                Keys.onEnterPressed: {
+                    if (acceptableInput) {
+                        codeEntryDialog.accept()
+                    }
+                }
             }
         }
     }
