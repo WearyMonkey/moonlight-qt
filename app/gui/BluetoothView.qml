@@ -512,19 +512,21 @@ Item {
                 inputMethodHints: (codeEntryDialog.requestType === BluetoothManager.EnterPasskey)
                                       ? Qt.ImhDigitsOnly : Qt.ImhNone
 
-                validator: RegExpValidator {
-                    // Passkeys are up to six digits, PINs up to 16 characters
-                    regExp: (codeEntryDialog.requestType === BluetoothManager.EnterPasskey)
-                                ? /[0-9]{1,6}/ : /.{1,16}/
-                }
+                // Passkeys are up to six digits, PINs up to 16 characters
+                maximumLength: (codeEntryDialog.requestType === BluetoothManager.EnterPasskey) ? 6 : 16
+
+                // The C++ side rejects invalid passkeys too
+                property bool inputValid: (codeEntryDialog.requestType === BluetoothManager.EnterPasskey)
+                                              ? /^[0-9]{1,6}$/.test(text)
+                                              : text.length > 0
 
                 Keys.onReturnPressed: {
-                    if (acceptableInput) {
+                    if (inputValid) {
                         codeEntryDialog.accept()
                     }
                 }
                 Keys.onEnterPressed: {
-                    if (acceptableInput) {
+                    if (inputValid) {
                         codeEntryDialog.accept()
                     }
                 }
